@@ -10,6 +10,52 @@ Referência: ios-sweet (`../ref/sweet/ios-sweet-main`, MIT): XNU + userland do i
 Kernel Samsung/LineageOS 20 do S9: `../ref/kernel/android_kernel_samsung_sdm845-lineage-20`.
 Firmware stock: `../ZTO-G9600ZHU9FVF2` (G9600ZHU9FVF2, Android 10).
 
+## Estado (2026-11-24)
+
+- **iOS 16.7.16 RESTAURADO E NO AR (boot #4, dono confirmou tela de bloqueio).** O prompt
+  `PROMPT-RESTAURAR-IOS16-2026-11-24.md` (Downloads) descreve o panic do launchd em 24/nov
+  ("no dyld cache"); causa real: o Mac flashou uma CÓPIA CORROMPIDA do v2 (readback do Mac
+  `55a02343` ≠ v2 local `867b4cf3`). O v2 local é a imagem boa de outubro (fsck OK, cache dyld
+  completo; `libSystem.B.dylib` NÃO existe solto no iOS 16 — vive só no cache, o "0 hits" do
+  catálogo era esperado). Reflashado `work/iosroot/ios16-root-v2.img` na userdata com
+  `tools/flash-userdata.sh` (readback `867b4cf3` bateu). sda20 = kernel 0098 (`boot-ios14.img`,
+  readback `eedda581` confirmado) — NÃO mexer.
+- **Ciclo do restauro:** boot #1 morreu no dpkg (dono resetou na tela da maçã: 1º boot do v2
+  demora 5-10 min fazendo dpkg+uicache — é normal, avisar antes). Boot #3 revelou a raiz da
+  tela da maçã infinita: o v2 é PRÉ-TRIM (533 daemons, bluetoothd/fairplayd crash-loop,
+  ~570 MB livres). O trim de 24/out morava no aparelho, não na imagem. Fix ao vivo por SSH:
+  `trim-daemons.py` (533→449) + BTAudioHALPlugin movido + reboot. Boot #4: **1,6 GB livres**,
+  jbsetup completo, Sileo, TCP/DNS provados (`ping 1.1.1.1`, `ssh git@github.com` do aparelho).
+  Na próxima reconstrução do root, rodar o trim dentro do `prep-ios6.sh` ANTES de flashar.
+- **Boot lento (15 min vs 7):** `kern.sweet_parallelism` bootava em 0 (padrão do 0098).
+  Setado `=2` ao vivo (NOTES 25/out: 23→31 fps mediana). Para o próximo kernel: default 2.
+- **Rede "sem internet" do dono era só o Safari/Sileo antes do s9net publicar:** cabos OK.
+- **M12 pronto pra flashar (NÃO gravado; uma mudança por boot):** `out/boot-m12.img`
+  (sha `10e9407912cd8bb936f6e26984da9ceba5c3c3075525e0592b2e71f207b3f25a`), escrito do zero
+  com os fatos do relatório do Bergamota (mesmo chip!): ordem PROVADA = energia → GMU fw +
+  HFI (bypass SMMU, M11) → GX OOB bit 22 → SPTPRAC → keep-alive OOB bit 16 → **CP init
+  (VBIF/UCHE/ROQ/anel 32K/SQE/ME_INIT) ANTES do zap** (zap antes do ME_INIT = illegal
+  instruction, commit 0103) → zap via SMC64 (INIT_IMAGE/MEM_SETUP/AUTH_AND_RESET, pas_id 13,
+  carve-out 0x8c415000) → SET_SECURE_MODE 0 → MEM_WRITE teste. AHB fence re-asserido antes
+  de cada burst GMU (0184). Registradores exatos de a6xx_reg.h (UCHE 0xE05-0xE18, ROQ 0x8C1/2,
+  AHB_CNTL 0x98D, ADDR_MODE 0x842, GMEM 0x100000 1 MiB, VBIF_GATE 0x302A). Headers gerados:
+  `tools/gpu-zap-embed.py` (zap Samsung mdt+b00+b01+b02, 1708 palavras) + SQE (8547 palavras,
+  34188 B > janela 0x8000, Bergamota 0183). PTE de 4 KiB (nunca PAGE_SIZE 16K, 0185) fica
+  para o driver no XNU — no shim tudo é físico (bypass).
+- **Estudos novos em `ref/` (dono pediu; agentes relataram):** `Bergamota` (timeline GPU
+  completa, PTE 4K, tile overhang 0234, pool 2 GiB 0237, cmd-db ≠ constantes Linux,
+  MMIO asm 0236), `hackios-xnu-userland`/`-kernel` (receita EAGL/Mesa: DYLD_INSERT no
+  backboardd, dlopen libredwood-gl, 8 métodos EAGLContext substituídos, Mesa 25.0.7
+  freedreno+osmesa, libdrm stand-in sobre IOUserClient `RedwoodGPU`, ioctls msm;
+  para o 16.7.16 re-extrair offsets de vtable do `work/dsc` a2s cache), `jesvi-ios`
+  (Wi-Fi: S20 = BCM4375 PCIe / POCO = WCN6750 WPSS; **WCN3990 do S9 roda no MPSS/modem:
+  precisa modem.mbn via PIL, rmtfs, pd-mapper, SMD/RPMSG — projeto de semanas**),
+  `portsmith-ios` (6 skills adotáveis como playbooks; entrada starqltechn = espelho do
+  nosso fork; vizinhos: flame=Metal/Turnip, apollo=GLES, gts7xlwifi=mais completo).
+- Pendências do dono desta sessão: FPS (M12 → depois driver XNU → Mesa), tela não apaga
+  de verdade (backlight/DPMS), Wi-Fi (futuro), boot 15 min (parallelism default no próximo
+  kernel), limpeza do iOS 14.3 (§6 do prompt, DEPOIS do 16 estável).
+
 ## Estado (2026-10-23)
 
 - M0: arquivos descompactados, boot.img stock desmontado, fatos de hardware conferidos no DTB stock (abaixo).
