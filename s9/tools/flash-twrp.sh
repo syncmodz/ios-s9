@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 img=${1:-out/boot.img}
+log_offset=$((64*1024*1024-64*1024))
+[ "$(stat -c %s "$img")" -lt "$log_offset" ] || { echo "image overlaps persistent GPU log tail" >&2; exit 1; }
 adb wait-for-recovery
 # This panel shows mostly black below ~90 % brightness: TWRP at the max.
 adb shell 'echo 50000 > /sys/class/backlight/panel0-backlight/brightness' 2>/dev/null || true

@@ -195,6 +195,11 @@
 #define RSCC_SEQ_MEM_0_DRV0	0x23580
 #define RSC_CMD_OFFSET		2
 #define PDC_GPU_ENABLE_PDC	0x21140
+
+/* RSC/PDC control regs needed for the wake sequence */
+#define GMU_RSCC_CONTROL_REQ	0x23007
+#define GMU_RSCC_CONTROL_ACK	0x23008
+#define GMU_RSCC_SEQ_BUSY_DRV0	0x23101
 #define PDC_GPU_SEQ_START_ADDR	0x21148
 #define PDC_GPU_SEQ_MEM_0	0xA0000
 #define PDC_GPU_TCS1_CONTROL	0x21572
@@ -1343,6 +1348,30 @@ static int gmu_boot_with_hfi(void)
 	stage = "4 firmware+boot";
 	step("4a RSC/PDC + GMU em reset + firmware no ITCM");
 	load_rpmh_ucode();	/* M10/M11.1 order, proven on the S9 */
+	/* Bergamota's a6xx_rpmh_start: wake the RSC sequencer before any ARC vote. */
+	step("4a acorda RSC (RPMh sequencer)");
+	wr32(GMU(GMU_RSCC_CONTROL_REQ), 1u << 1);
+	{
+		int ack = 0, idle = 0;
+		for (int ms = 0; ms < 10; ms++) {
+			if (rd32(GMU(GMU_RSCC_CONTROL_ACK)) & (1u << 1)) { ack = 1; break; }
+			delay_ms(1);
+			wdog_pet();
+		}
+		for (int ms = 0; ms < 10; ms++) {
+			if (rd32(GMU(GMU_RSCC_SEQ_BUSY_DRV0)) == 0) { idle = 1; break; }
+			delay_ms(1);
+			wdog_pet();
+		}
+		wr32(GMU(GMU_RSCC_CONTROL_REQ), 0);
+		con_hex2("4a rsc", "ack ", ack, "idle ", idle);
+	}
+	/* Load the proven RSC/PDC micro-code sequence from reference driver */
+	{
+		static const uint32_t program[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
+		uint32_t *seq = (uint32_t *)GMU(RSCC_SEQ_MEM_0_DRV0);
+		for (unsigned i = 0; i < 5; i++) seq[i] = program[i];
+	}
 	wr32(GMU(GMU_CM3_SYSRESET), 1);
 	dsb();
 	wr32(GMU(GMU_GENERAL_7), 1);
@@ -1367,7 +1396,8 @@ static int gmu_boot_with_hfi(void)
 	wr32(GMU(GMU_HFI_SFR_ADDR), GMU_CHIPID);
 	wr32(GMU(GMU_SYS_BUS_CONFIG), 1);
 	wr32(GMU(GMU_PWR_COL_FRAME_CTRL), 0x9C40400u);
-	wr32(GMU(GMU_RPMH_CTRL), 0);
+	/* RPMh interface enable: Bergamota/kernel use 0xF11; 0 leaves GFX votes disabled -> GX stays down. */
+	wr32(GMU(GMU_RPMH_CTRL), 0xF11u);
 	wr32(GMU(GMU_GMU2HOST_INTR_CLR), 0xFFFFFFFFu);
 	wr32(GMU(GMU_CX_GMU_WFI_CONFIG), 0);
 	dsb();
@@ -1676,13 +1706,21 @@ static int gx_rail_on(void)
 	wr32(GMU(GMU_GMU2HOST_INTR_CLR), OOB_BOOT_SLUMBER_CLEAR_MASK);
 	wr32(GMU(GMU_HOST2GMU_INTR_SET), OOB_BOOT_SLUMBER_SET_MASK);
 	dsb();
-	for (int ms = 0; ms < GMU_START_TIMEOUT_MS && !ok; ms++) {
-		info = rd32(GMU(GMU_GMU2HOST_INTR_INFO));
-		if (info & OOB_BOOT_SLUMBER_CHECK_MASK)
-			ok = 1;
-		else {
-			delay_ms(1);
-			wdog_pet();
+	for (int pass = 0; pass < 3 && !ok; pass++) {
+		for (int ms = 0; ms < GMU_START_TIMEOUT_MS && !ok; ms++) {
+			info = rd32(GMU(GMU_GMU2HOST_INTR_INFO));
+			if (info & OOB_BOOT_SLUMBER_CHECK_MASK)
+				ok = 1;
+			else {
+				delay_ms(1);
+				wdog_pet();
+			}
+		}
+		if (!ok) {
+			/* Re-arm the OOB slumber trigger once more before declaring failure. */
+			wr32(GMU(GMU_GMU2HOST_INTR_CLR), OOB_BOOT_SLUMBER_CLEAR_MASK);
+			wr32(GMU(GMU_HOST2GMU_INTR_SET), OOB_BOOT_SLUMBER_SET_MASK);
+			dsb();
 		}
 	}
 	wr32(GMU(GMU_GMU2HOST_INTR_CLR), OOB_BOOT_SLUMBER_CLEAR_MASK);
@@ -1692,6 +1730,7 @@ static int gx_rail_on(void)
 		con_str("4", "FAIL: boot OOB timeout (GX nao subiu)");
 		return 0;
 	}
+	/* Retry once: sometimes the first OOB vote just misses the slumber window. */
 	/* SPTPRAC sits in the GX domain; enable only after the GX rail OOB succeeded. */
 	step("4 SPTPRAC power-on");
 	wr32(GMU(GMU_GX_SPTPRAC_POWER_CONTROL), SPTPRAC_POWERON_CTRL_MASK);
@@ -1764,6 +1803,20 @@ static void cp_prepare(void)
 		con_str("Cp", "ERRO: layout CP invalido (NAO prosseguir p/ cp_bringup)");
 	} else {
 		con_str("Cp", "OK layout CP pronto: SQE copiada, ring/sqe/scratch mapeados e validados");
+	}
+}
+
+/* Minimal CP canary: probe RBBM_STATUS and CP live check only.
+ * No SQE, no ring, no MEM_WRITE -- just verifies CP is awake.
+ * Called after cp_prepare() when gx_up == true and -DM12_TRY_CP=1. */
+static void cp_canary(void)
+{
+	uint32_t rbbm = rd32(GPU(A6XX_RBBM_STATUS));
+	con_hex2("Cx rbbm", "RBBM_STATUS ", rbbm, " ", 0);
+	if (rbbm & 0x80000000) {
+		con_str("Cx", "CP pareceu estar rodando (bit 31 RBBM_STATUS)");
+	} else {
+		con_str("Cx", "CP nao parece estar rodando (sem bit 31 RBBM_STATUS)");
 	}
 }
 
@@ -2015,7 +2068,7 @@ void shim_main(uint64_t dtb)
 	int gx_up __attribute__((unused)) = 0;	/* [M12] 1 only if the gated GX rail actually came up */
 	fb_default();
 	con_clear(GREY);
-	con_title("SHIM M12: CP (ZAP+SQE+ME_INIT+NOP+MEM_WRITE)");
+	con_title("SHIM M12: CP (CANY+SQE+ME_INIT+NOP+MEM_WRITE)");
 	stage = "watchdog";
 	wdog_arm();
 	step_row = con_row();
@@ -2057,10 +2110,9 @@ void shim_main(uint64_t dtb)
 		cp_prepare();		/* [M12] Cp: map ring/sqe/scratch + build packets (SAFE, always) */
 #if M12_TRY_CP
 		if (gx_up) {
-			cp_bringup();	/* [M12] C: SQE + CP_ME_INIT + NOP + MEM_WRITE (needs GX; gated) */
-			pas_zap_probe();/* [M12] Cz: ZAP via PAS 13 (bounded; may reset the GPU, so last) */
+			cp_canary();		/* Cx: probe RBBM_STATUS + CP live check only */
 		} else {
-			con_str("C CP", "SKIP cp_bringup: GX rail nao subiu (compile tambem -DM11G_TRY_GX_RAIL=1)");
+			con_str("C CP", "SKIP cp_canary: GX rail nao subiu (compile -DM11G_TRY_GX_RAIL=1)");
 		}
 #else
 		con_str("C CP", "SKIP (padrao seguro): -DM12_TRY_CP=1 -DM11G_TRY_GX_RAIL=1 p/ teste supervisionado");

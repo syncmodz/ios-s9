@@ -80,12 +80,11 @@ static uint32_t be32(const uint8_t *p)
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-/*
- * Issue one SCSI command (read direction or no data) in slot 0.
- * Returns 0 on success, otherwise a code describing the failure stage.
- */
+enum ufs_direction { UFS_NONE, UFS_READ, UFS_WRITE };
+static int ufs_ready;
+
 static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
-    uint32_t *ocs_out, uint32_t *status_out)
+    enum ufs_direction dir, uint32_t *ocs_out, uint32_t *status_out)
 {
 	static uint8_t tag;
 	zero(&utrl[0], sizeof(utrl[0]));
@@ -93,7 +92,7 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 
 	/* Command UPIU: header (12 bytes), expected length, CDB. */
 	ucd.cmd[0] = 0x01;			/* transaction type: COMMAND */
-	ucd.cmd[1] = len ? 0x40 : 0x00;		/* flags: R (data in) */
+	ucd.cmd[1] = dir == UFS_READ ? 0x40 : (dir == UFS_WRITE ? 0x20 : 0x00); /* direction */
 	ucd.cmd[2] = lun;
 	ucd.cmd[3] = ++tag;
 	ucd.cmd[12] = len >> 24;
@@ -104,7 +103,7 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 		ucd.cmd[16 + i] = cdb[i];
 
 	uintptr_t ucd_pa = (uintptr_t)&ucd;
-	utrl[0].dw0 = (1u << 28) | ((len ? 2u : 0u) << 25) | (1u << 24);	/* UFS storage, dev->host */
+	utrl[0].dw0 = (1u << 28) | ((dir == UFS_NONE ? 0u : (dir == UFS_WRITE ? 1u : 2u)) << 25) | (1u << 24); /* data command */
 	utrl[0].dw2 = 0x0f;			/* OCS: invalid until the host updates it */
 	utrl[0].ucdba = (uint32_t)ucd_pa;
 	utrl[0].ucdbau = (uint32_t)(ucd_pa >> 32);
@@ -140,7 +139,62 @@ static uint32_t read_blocks(uint32_t lba, uint32_t count, void *buf)
 {
 	uint8_t cdb[10] = { 0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, count >> 8, count, 0 };
 	uint32_t ocs, st;
-	return scsi(0, cdb, sizeof(cdb), buf, count * BLOCK, &ocs, &st);
+	return scsi(0, cdb, sizeof(cdb), buf, count * BLOCK, UFS_READ, &ocs, &st);
+}
+
+static uint32_t write_blocks(uint32_t lba, uint32_t count, const void *buf)
+{
+	uint8_t cdb[10] = { 0x2a, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, count >> 8, count, 0 };
+	uint32_t ocs, st;
+	return scsi(0, cdb, sizeof(cdb), (void *)buf, count * BLOCK, UFS_WRITE, &ocs, &st);
+}
+
+#define BOOT_FIRST_LBA 0x16e0bu
+#define BOOT_BLOCKS 16384u
+#define LOG_BLOCKS 16u
+#define LOG_FIRST_LBA (BOOT_FIRST_LBA + BOOT_BLOCKS - LOG_BLOCKS)
+#define LOG_SLOT_BLOCKS 8u
+
+int ufs_boot_log_geometry(uint64_t *boot_bytes, uint64_t *log_lba, uint32_t *log_blocks)
+{
+	uint32_t cap = ufs_rd(REG_CAP), hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
+	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY) || ufs_rd(REG_UTRLDBR))
+		return 1;
+	ufs_wr(REG_UTRLRSR, 0);
+	uintptr_t list = (uintptr_t)utrl;
+	ufs_wr(REG_UTRLBA, (uint32_t)list);
+	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+	ufs_wr(REG_UTRLRSR, 1);
+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) || !(ufs_rd(REG_UTRLRSR) & 1))
+		return 2;
+	if (boot_bytes) *boot_bytes = (uint64_t)BOOT_BLOCKS * BLOCK;
+	if (log_lba) *log_lba = LOG_FIRST_LBA;
+	if (log_blocks) *log_blocks = LOG_BLOCKS;
+	(void)cap;
+	ufs_ready = 1;
+	return 0;
+}
+
+int ufs_read_blocks64(uint64_t lba, uint32_t blocks, void *buf)
+{
+	if (!ufs_ready || lba < LOG_FIRST_LBA || blocks == 0 || blocks > LOG_BLOCKS || lba + blocks > LOG_FIRST_LBA + LOG_BLOCKS)
+		return 1;
+	return read_blocks((uint32_t)lba, blocks, buf);
+}
+
+int ufs_write_verify_blocks64(uint64_t lba, uint32_t blocks, const void *buf)
+{
+	static uint8_t verify[16 * BLOCK] __attribute__((aligned(4096)));
+	if (!ufs_ready || lba < LOG_FIRST_LBA || blocks == 0 || blocks > LOG_BLOCKS || lba + blocks > LOG_FIRST_LBA + LOG_BLOCKS)
+		return 1;
+	if (write_blocks((uint32_t)lba, blocks, buf))
+		return 2;
+	if (read_blocks((uint32_t)lba, blocks, verify))
+		return 3;
+	for (uint32_t i = 0; i < blocks * BLOCK; i++)
+		if (verify[i] != ((const uint8_t *)buf)[i])
+			return 4;
+	return 0;
 }
 
 static int streq(const char *a, const char *b)
@@ -244,21 +298,21 @@ void test_ufs(void)
 	static const uint8_t tur[6] = { 0x00 };
 	/* A first command may report a unit attention; retry a few times. */
 	for (int i = 0; i < 3; i++) {
-		rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+		rc = scsi(0, tur, sizeof(tur), 0, 0, UFS_NONE, &ocs, &st);
 		con_hex2("UFS TUR", "rc=", rc, "ocs/st=", ocs << 8 | st);
 		if (!rc)
 			break;
 	}
 
 	static const uint8_t cap10[10] = { 0x25 };	/* READ CAPACITY(10) */
-	rc = scsi(0, cap10, sizeof(cap10), data, 8, &ocs, &st);
+	rc = scsi(0, cap10, sizeof(cap10), data, 8, UFS_READ, &ocs, &st);
 	con_hex2("UFS CAP", "rc=", rc, "ocs/st=", ocs << 8 | st);
 	if (!rc)
 		con_hex2("UFS LUN0", "lastlba=", be32(data), "blk=", be32(data + 4));
 
 	/* READ(10) LBA 0, 2 blocks: protective MBR and the GPT header. */
 	static const uint8_t rd10[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 2, 0 };
-	rc = scsi(0, rd10, sizeof(rd10), data, 2 * BLOCK, &ocs, &st);
+	rc = scsi(0, rd10, sizeof(rd10), data, 2 * BLOCK, UFS_READ, &ocs, &st);
 	con_hex2("UFS READ", "rc=", rc, "ocs/st=", ocs << 8 | st);
 	if (rc)
 		return;

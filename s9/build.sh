@@ -45,7 +45,7 @@ m11d) main="m11d.c con.c plat.c" ;;	# M11.1: V3 diagnostic, one GPU-SMMU read pe
 m11e) main="m11e.c con.c plat.c" ;;	# M11.2: GPU-SMMU translate (S9 arm-smmu.c) + GMU boot + HFI INIT/FW_VER
 m11f) main="m11f.c con.c plat.c" ;;	# M11.3: m11e baseline + read-only RPMh cmd-db discovery + GX power-state readout
 m11g) main="m11g.c con.c plat.c" ;;	# M11.4: m11f + OPP-derived GX/MX vote indices + 3z teardown fix + default-off gx_rail_on
-m12) main="m12.c con.c plat.c" ;;	# M12:   m11g base + CP bring-up (SQE/ZAP/CP_ME_INIT/NOP/MEM_WRITE); CP gated -DM12_TRY_CP=1
+m12) main="m12.c con.c plat.c ufs.c gpu-log.c" ;;	# M12:   m11g base + CP bring-up (SQE/ZAP/CP_ME_INIT/NOP/MEM_WRITE); CP gated -DM12_TRY_CP=1
 m4) main="m4.c con.c plat.c loader.c"
     [ -f "${PAYLOAD:-}" ] || { echo "m4 needs PAYLOAD=path/to/payload.bin (tools/mkpayload.py)" >&2; exit 2; } ;;
 *) echo "usage: build.sh [m1|m2|m3|m4|m5|m6|m7|m8|m9|m10|m11|m11d|m11e|m11f|m11g|m12]" >&2; exit 2 ;;
