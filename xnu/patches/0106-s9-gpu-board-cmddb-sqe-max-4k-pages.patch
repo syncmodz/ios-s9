@@ -1,0 +1,334 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index e7200f4..e753a78 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -464,7 +464,7 @@ sweet_a630_fw_put(void *buf, size_t len)
+ /* cmd-db (read-only): ARC level tables for the DCVS votes             */
+ /* ------------------------------------------------------------------ */
+ 
+-#define CMDDB_PA        0x85fe0000u     /* live DT reserved-memory@85fe0000 "qcom,cmd-db" */
++#define CMDDB_PA        0x861e0000u     /* S9 live DT qcom,cmd-db@861e0000 (beryllium: 0x85fe0000) */
+ #define CMDDB_SIZE      0x00020000u
+ #define CMDDB_MAGIC     0x0c0330dbu
+ #define CMDDB_HEADER    144u
+@@ -1779,17 +1779,17 @@ gpu_gx_slumber(void)
+ #define RING_OFF                0x04000u
+ #define RING_SIZE               0x8000u
+ #define SQE_OFF                 0x0c000u
+-#define SQE_MAX                 0x8000u
+-#define SCRATCH_OFF             0x14000u
++#define SQE_MAX                 0x10000u        /* linux-firmware a630_sqe.fw is 34188 bytes */
++#define SCRATCH_OFF             0x1c000u
+ #define SCRATCH_SIZE            0x4000u
+ #define RING_VA                 (CP_GPU_VA + 0x00000u)
+ #define SQE_VA                  (CP_GPU_VA + 0x10000u)
+-#define SCRATCH_VA              (CP_GPU_VA + 0x20000u)
++#define SCRATCH_VA              (CP_GPU_VA + 0x30000u)   /* SQE_VA + SQE_MAX (0x40020000) stays an unmapped guard */
+ #define SCRATCH_RPTR            0x000u          /* RPTR shadow (disabled by NO_UPDATE) */
+ #define SCRATCH_MEMWR           0x100u
+ #define SCRATCH_TS              0x110u
+-#define SCRATCH_FENCE           0x200u
+-#define SCRATCH_FILL            0x400u          /* stage 8 fill test: 64 dwords */          /* kernel interface: last completed submission (CACHE_FLUSH_TS target) */
++#define SCRATCH_FENCE           0x200u          /* kernel interface: last completed submission (CACHE_FLUSH_TS target) */
++#define SCRATCH_FILL            0x400u          /* stage 8 fill test: 64 dwords */
+ #define CP_RB_CNTL_VALUE        ((1u << 27) | (2u << 8) | 12u)  /* NO_UPDATE, 32 byte blocks, 32 KiB ring */
+ 
+ #define CP_NOP                  16
+@@ -2233,6 +2233,7 @@ gpu_cp_fill_test(void)
+ #define GVM_END                 0x100000000ull
+ #define GVM_GUARD               0x1000ull       /* unmapped page after every kernel-placed buffer */
+ #define GVM_MAXFREE             512
++#define PTP_TABLE               0x1000ull       /* a GPU table is 4 KiB; xnu's PAGE_SIZE is 16 KiB: never use PAGE_SIZE for GPU pages */
+ #define PTP_PAGES               256             /* 1 MiB of tables: 2 L2 + up to 254 L3 (2 MiB each) */
+ 
+ static struct {
+@@ -2253,6 +2254,7 @@ static struct {
+ static unsigned gvm_nfree;
+ 
+ extern void SweetAdrenoPublish(void);   /* iokit/Kernel/arm/SweetAdreno.cpp */
++void sweet_gpu_report(const char *why);
+ 
+ static bool
+ gvm_init(void)
+@@ -2260,7 +2262,7 @@ gvm_init(void)
+ 	if (ptp) {
+ 		return true;
+ 	}
+-	if (!dma_alloc((vm_size_t)PTP_PAGES * PAGE_SIZE, &ptp, &ptp_pa)) {
++	if (!dma_alloc((vm_size_t)PTP_PAGES * PTP_TABLE, &ptp, &ptp_pa)) {
+ 		ptp = 0;
+ 		return false;
+ 	}
+@@ -2277,13 +2279,13 @@ gvm_table_page(void)
+ 	if (ptp_used >= PTP_PAGES) {
+ 		return 0;
+ 	}
+-	return ptp_pa + (uint64_t)(ptp_used++) * PAGE_SIZE;
++	return ptp_pa + (uint64_t)(ptp_used++) * PTP_TABLE;
+ }
+ 
+ static volatile uint64_t *
+ gvm_table_va(uint64_t pa)
+ {
+-	if (pa < ptp_pa || pa - ptp_pa >= (uint64_t)PTP_PAGES * PAGE_SIZE || (pa & 0xfff)) {
++	if (pa < ptp_pa || pa - ptp_pa >= (uint64_t)PTP_PAGES * PTP_TABLE || (pa & 0xfff)) {
+ 		return NULL;
+ 	}
+ 	return (volatile uint64_t *)(ptp + (pa - ptp_pa));
+@@ -2437,7 +2439,46 @@ sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly)
+ 		return false;
+ 	}
+ 	pte_wr((vm_offset_t)slot, 0, pa | PTE_PAGE_NC | (readonly ? PTE_RDONLY : 0));
+-	a630_dev.bytes_mapped += PAGE_SIZE;
++	a630_dev.bytes_mapped += 0x1000;
++	return true;
++}
++
++/* Invalidate the context's TLB after a batch of map calls (walks may be cached for tables that were still empty). */
++void
++sweet_gpu_vm_flush(void)
++{
++	if (a630_dev.ready) {
++		gvm_tlb_flush();
++	}
++}
++
++/*
++ * A translation fault of the CP's context bank 1 (FSR fault bits; bit 10 is a status bit that read 0x400 from
++ * boot on hardware and is ignored). Logs it, clears it, and declares the GPU lost: the CP is wedged on the faulting
++ * access (the context terminates instead of stalling, but the CP does not recover) and nothing is reset here.
++ */
++bool
++sweet_gpu_check_fault(void)
++{
++	vm_offset_t b;
++	uint32_t fsr;
++
++	if (!a630_dev.ready || !smmu_base) {
++		return false;
++	}
++	b = smmu_base + SMMU_CB(CP_CB);
++	fsr = gpu_rd(b, SMMU_CB_FSR);
++	if (!(fsr & 0xc00001feu)) {
++		return false;
++	}
++	printf("SWEET GPU: SMMU CB%u FAULT: FSR %#x FAR %#x%08x FSYNR0 %#x\n", CP_CB, fsr,
++	    gpu_rd(b, SMMU_CB_FAR + 4), gpu_rd(b, SMMU_CB_FAR), gpu_rd(b, SMMU_CB_FSYNR0));
++	gpu_wr(b, SMMU_CB_FSR, fsr);
++	if (!a630_dev.lost) {
++		a630_dev.lost = true;
++		a630_dev.hangs++;
++		sweet_gpu_report("GPU LOST (SMMU fault)");
++	}
+ 	return true;
+ }
+ 
+@@ -2449,7 +2490,7 @@ sweet_gpu_vm_unmap(uint64_t iova, uint64_t size)
+ 		volatile uint64_t *slot = gvm_slot(iova + d, false);
+ 		if (slot && *slot) {
+ 			pte_wr((vm_offset_t)slot, 0, 0);
+-			a630_dev.bytes_mapped -= PAGE_SIZE;
++			a630_dev.bytes_mapped -= 0x1000;
+ 		}
+ 	}
+ 	gvm_tlb_flush();
+@@ -2547,6 +2588,17 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+ 	if (!sweet_gpu_ready() || count == 0 || count > 128) {
+ 		return 0;
+ 	}
++	{
++		vm_offset_t b = smmu_base + SMMU_CB(CP_CB);
++		uint32_t fsr = gpu_rd(b, SMMU_CB_FSR);
++		if (fsr & 0xc00001feu) {
++			(void)sweet_gpu_check_fault();
++			return 0;
++		}
++		if (fsr) {
++			gpu_wr(b, SMMU_CB_FSR, fsr);    /* stale status bits (0x400 from boot) */
++		}
++	}
+ 	for (unsigned i = 0; i < 20000; i++) {
+ 		uint32_t rptr = gpu_r(A6XX_CP_RB_RPTR);
+ 		room = (rptr + RING_SIZE / 4 - ring_wptr - 1) % (RING_SIZE / 4);
+@@ -2818,7 +2870,7 @@ sweet_a630_probe(void)
+ 	int mode = 0;
+ 	thread_t thread;
+ 
+-	if (!sweet_board_beryllium()) {
++	if (!sweet_board_starqltechn()) {
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("sweetgpu", &mode, sizeof(mode));
+diff --git a/bsd/dev/sweet_board.h b/bsd/dev/sweet_board.h
+new file mode 100644
+index 0000000..59fffdc
+--- /dev/null
++++ b/bsd/dev/sweet_board.h
+@@ -0,0 +1,83 @@
++/*
++ * Board identity and DMA cache helpers for the SWEET kernel.
++ *
++ * This tree is the Galaxy S9 (SM-G9600, starqltechn, SDM845) port. The
++ * ADT root compatible built by s9port/tools/mkadt.py names the board; the
++ * device drivers that are shared with the other sweet targets use these
++ * helpers to decide whether they should run here.
++ *
++ *   samsung,starqltechn  Galaxy S9, SM-G9600, SDM845 (this port)
++ */
++#ifndef _SWEET_BOARD_H_
++#define _SWEET_BOARD_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <pexpert/device_tree.h>
++
++/*
++ * Real cache maintenance for device DMA. This build defines
++ * __ARM_COHERENT_IO__ (apple_arm64_common.h), which turns flush_dcache64(),
++ * clean_dcache64() and dcache_incoherent_io_*() into a bare "dsb sy". The
++ * SDM845 DMA masters (USB DWC3, the SMMU's table walker, UFS, the GPU/GMU/CP)
++ * are not Apple's coherent fabric: clean+invalidate the buffer by kernel VA
++ * to the point of coherency instead (harmless where the master is coherent).
++ * Call after the CPU wrote data/descriptors the device will read, and before
++ * the CPU reads data the device wrote.
++ */
++static inline void
++sweet_dma_sync_va(const void *va, size_t len)
++{
++	uint64_t ctr;
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++	uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 0xf);      /* DminLine */
++	uintptr_t p = (uintptr_t)va & ~(line - 1);
++	uintptr_t end = (uintptr_t)va + len;
++
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (; p < end; p += line) {
++		__asm__ volatile ("dc civac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline bool
++sweet_board_is(const char *want)
++{
++	DTEntry root;
++	void const *prop;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", &prop, &size) != kSuccess) {
++		return false;
++	}
++	const char *s = (const char *)prop, *end = s + size;
++	while (s < end) {
++		const char *a = s, *b = want;
++		while (a < end && *a && *a == *b) {
++			a++, b++;
++		}
++		if (a < end && *a == 0 && *b == 0) {
++			return true;
++		}
++		while (s < end && *s) {
++			s++;
++		}
++		s++;
++	}
++	return false;
++}
++
++static inline bool
++sweet_board_starqltechn(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		cached = sweet_board_is("samsung,starqltechn") ? 1 : 0;
++	}
++	return cached == 1;
++}
++
++#endif /* _SWEET_BOARD_H_ */
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+index ff83baa..8ee964b 100644
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -31,6 +31,7 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <kern/clock.h>
++#include <kern/task.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/proc.h>
+@@ -47,6 +48,8 @@ bool sweet_gpu_iova_reserve(uint64_t iova, uint64_t size);
+ void sweet_gpu_iova_free(uint64_t iova, uint64_t size);
+ bool sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly);
+ void sweet_gpu_vm_unmap(uint64_t iova, uint64_t size);
++void sweet_gpu_vm_flush(void);
++bool sweet_gpu_check_fault(void);
+ void sweet_gpu_cache_sync(void *va, size_t len);
+ uint32_t sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count);
+ bool sweet_gpu_fence_done(uint32_t fence);
+@@ -65,6 +68,7 @@ void SweetAdrenoPublish(void);
+ #define WAIT_PATIENCE_MS        5000    /* a wait that asks for more than this is cut here and the GPU declared lost */
+ #define CLOSE_PATIENCE_MS       2000
+ #define IOVA_UNSET              0
++#define GPU_PAGE                0x1000ull       /* SMMU granule; never PAGE_SIZE (16 KiB) */
+ 
+ static IOLock *gAdrenoLock;
+ static uint32_t gAdrenoClients;
+@@ -272,8 +276,8 @@ SweetAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
+ 		if (sweet_gpu_fence_done(fence)) {
+ 			return true;
+ 		}
+-		if (!sweet_gpu_ready()) {
+-			return false;
++		if (sweet_gpu_check_fault() || !sweet_gpu_ready()) {
++			return false;                   /* the CP faulted: fail now instead of waiting for the timeout */
+ 		}
+ 		if (waited >= limit || waited >= cap) {
+ 			if (ns >= NSEC_PER_SEC && waited >= cap) {
+@@ -346,15 +350,17 @@ SweetAdrenoUserClient::mapGem(struct sweet_gem *slot, uint32_t flags, uint32_t *
+ 	}
+ 	bool ok = true;
+ 	uint64_t mapped = 0;
+-	for (; mapped < size && ok; mapped += PAGE_SIZE) {
++	/* The GPU's pages are 4 KiB, xnu's are 16 KiB: one PTE per 4 KiB, each from its own physical address. */
++	for (; mapped < size && ok; mapped += GPU_PAGE) {
+ 		IOByteCount length = 0;
+ 		addr64_t pa = slot->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
+-		ok = pa != 0 && (pa & (PAGE_SIZE - 1)) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
++		ok = pa != 0 && (pa & (GPU_PAGE - 1)) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
+ 	}
++	sweet_gpu_vm_flush();
+ 	if (!ok) {
+ 		sweet_gpu_vm_unmap(iova, mapped);
+ 		sweet_gpu_iova_free(iova, taken);
+-		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / PAGE_SIZE);
++		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / GPU_PAGE);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	slot->iova = iova;
+@@ -448,11 +454,12 @@ SweetAdrenoUserClient::gemInfo(struct sweet_msm_gem_info *r)
+ 				uint64_t old = g->iova, oldLen = g->vaLen, newIova = r->value;
+ 				bool ok = true;
+ 				uint64_t mapped = 0;
+-				for (; mapped < g->size && ok; mapped += PAGE_SIZE) {
++				for (; mapped < g->size && ok; mapped += GPU_PAGE) {
+ 					IOByteCount length = 0;
+ 					addr64_t pa = g->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
+ 					ok = pa != 0 && sweet_gpu_vm_map(newIova + mapped, pa, (g->flags & SWEET_MSM_BO_GPU_READONLY) != 0);
+ 				}
++				sweet_gpu_vm_flush();
+ 				if (!ok) {
+ 					sweet_gpu_vm_unmap(newIova, mapped);
+ 					sweet_gpu_iova_free(newIova, g->size);
+@@ -662,7 +669,7 @@ SweetAdrenoUserClient::waitFenceCall(struct sweet_msm_wait_fence *r)
+ 	} else {
+ 		uint64_t ns = (r->timeout.tv_sec < 0 || r->timeout.tv_nsec < 0) ? 0 :
+ 		    (uint64_t)r->timeout.tv_sec * NSEC_PER_SEC + (uint64_t)r->timeout.tv_nsec;
+-		ret = waitFence(r->fence, ns) ? kIOReturnSuccess : (sweet_gpu_ready() ? kIOReturnTimeout : kIOReturnNotReady);
++		ret = waitFence(r->fence, ns) ? kIOReturnSuccess : (sweet_gpu_ready() ? kIOReturnTimeout : kIOReturnIOError);
+ 	}
+ 	IOLockUnlock(gAdrenoLock);
+ 	return ret;
