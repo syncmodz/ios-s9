@@ -55,7 +55,10 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
+          for t in jq gum cmake ninja; do
+            if command -v "$t" >/dev/null 2>&1; then echo "$t already installed: $(command -v $t)"; else echo "installing $t"; brew install "$t"; fi
+          done
           # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
