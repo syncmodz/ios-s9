@@ -1,0 +1,70 @@
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+index e753a78..5b91ff2 100644
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -464,8 +464,12 @@ sweet_a630_fw_put(void *buf, size_t len)
+ /* cmd-db (read-only): ARC level tables for the DCVS votes             */
+ /* ------------------------------------------------------------------ */
+ 
+-#define CMDDB_PA        0x861e0000u     /* S9 live DT qcom,cmd-db@861e0000 (beryllium: 0x85fe0000) */
+-#define CMDDB_SIZE      0x00020000u
++/* SDM845 DT qcom,cmd-db@861e0000 holds reg = <0xc3f000c 8>: a locator with
++ * (u32 pa, u32 size) of the actual cmd-db, as Linux's cmd-db.c and the S9
++ * USB/RPMH drivers (sweet_usb.c S9_CMDDB_LOCATOR_PA, sweet_rpmh.c RH_DICT_PA)
++ * read it. Mapping 0x861e0000 directly only sees zeroes. */
++#define CMDDB_LOCATOR_PA 0x0c3f000cu
++#define CMDDB_SIZE_MAX   0x00100000u
+ #define CMDDB_MAGIC     0x0c0330dbu
+ #define CMDDB_HEADER    144u
+ #define CMDDB_ENTRY     24u
+@@ -473,6 +477,7 @@ sweet_a630_fw_put(void *buf, size_t len)
+ #define CMDDB_SLAVE_BCM 5u
+ 
+ static vm_offset_t cmddb;
++static uint32_t cmddb_size;
+ 
+ static uint32_t
+ db_rd(uint32_t off)
+@@ -489,22 +494,38 @@ db16(uint32_t off)
+ static bool
+ db_range(uint32_t off, uint32_t size)
+ {
+-	return off <= CMDDB_SIZE && size <= CMDDB_SIZE - off;
++	return off <= cmddb_size && size <= cmddb_size - off;
+ }
+ 
+ static bool
+ cmddb_map(void)
+ {
+ 	if (!cmddb) {
+-		cmddb = ml_io_map(CMDDB_PA, CMDDB_SIZE);
++		vm_offset_t loc = ml_io_map(CMDDB_LOCATOR_PA, 8);
++		if (loc == 0) {
++			printf("SWEET GPU: cmd-db locator map failed\n");
++			return false;
++		}
++		uint32_t pa = gpu_rd(loc, 0);
++		uint32_t size = gpu_rd(loc, 4);
++		(void)ml_io_unmap(loc);
++		printf("SWEET GPU: cmd-db locator %#x -> pa %#x size %#x\n", CMDDB_LOCATOR_PA, pa, size);
++		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
++		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) || size < CMDDB_HEADER ||
++		    size > CMDDB_SIZE_MAX || (uint64_t)pa + size > 0x100000000ULL) {
++			printf("SWEET GPU: invalid cmd-db locator\n");
++			return false;
++		}
++		cmddb = ml_io_map(pa, size);
++		cmddb_size = size;
+ 	}
+ 	if (!cmddb) {
+ 		printf("SWEET GPU: cmd-db map failed\n");
+ 		return false;
+ 	}
+ 	if (db_rd(4) != CMDDB_MAGIC || db_rd(0) != 1 || (db_rd(140) & 1u)) {
+-		printf("SWEET GPU: cmd-db at %#x: version %#x magic %#x flags %#x not usable\n",
+-		    CMDDB_PA, db_rd(0), db_rd(4), db_rd(140));
++		printf("SWEET GPU: cmd-db size %#x: version %#x magic %#x flags %#x not usable\n",
++		    cmddb_size, db_rd(0), db_rd(4), db_rd(140));
+ 		return false;
+ 	}
+ 	return true;
