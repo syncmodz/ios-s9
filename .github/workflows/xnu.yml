@@ -55,13 +55,12 @@ jobs:
 
       - name: Deps
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
-          for t in jq gum cmake ninja; do
-            if command -v "$t" >/dev/null 2>&1; then echo "$t already installed: $(command -v $t)"; else echo "installing $t"; brew install "$t"; fi
-          done
-          # build.sh only checks that xcodes exists (Xcode is preinstalled)
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # No brew here: it hung for 15+ min in this runner. The image already
+          # ships jq, cmake and ninja; gum is only used when MACOS_VERSION is
+          # empty and xcodes is only checked with command -v by build.sh.
+          for t in jq cmake ninja; do command -v "$t" || { echo "missing $t" >&2; exit 1; }; done
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes /usr/local/bin/gum
           sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
