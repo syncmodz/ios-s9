@@ -1,0 +1,16 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+index 8ee964b..d925419 100644
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -684,9 +684,9 @@ SweetAdrenoUserClient::surfaceBo(struct sweet_gpu_surface_bo *r)
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	if (s->memory == NULL || s->wrapped) {
++	if (s->memory == NULL) {
+ 		s->release();
+-		return kIOReturnUnsupported;       /* wrapped client memory is pageable: never entered into the GPU */
++		return kIOReturnUnsupported;       /* no backing memory: never entered into the GPU */
+ 	}
+ 	uint64_t size = round_page_64(s->memory->getLength());
+ 	r->size = size;
